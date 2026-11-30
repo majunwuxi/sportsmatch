@@ -9,4 +9,5 @@ WorkingDirectory=/opt/sportsmatch
 EnvironmentFile=/opt/sportsmatch/.env
 StateDirectory=sportsmatch-sporttery
 ExecStart=/opt/sportsmatch/.venv/bin/python -m scripts.sync_sporttery_numbers --apply --report-dir /var/lib/sportsmatch-sporttery
+SuccessExitStatus=2
 TimeoutStartSec=4min

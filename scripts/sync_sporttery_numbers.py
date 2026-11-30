@@ -73,8 +73,10 @@ def parse_page(html, sport, sale_day):
             raise ValueError(f"{number}: conflicting match cards")
         records[number] = row
 
-    if not expected or set(records) != expected:
-        raise ValueError(f"missing or unconfirmed listing: {sorted(expected - records.keys())}")
+    if not expected:
+        raise ValueError(f"no {prefix} match numbers found for {sale_day}; listing unconfirmed")
+    if set(records) != expected:
+        raise ValueError(f"missing match cards: {sorted(expected - records.keys())}")
     if len({row["source_id"] for row in records.values()}) != len(records):
         raise ValueError("multiple numbers for the same source match")
     return [records[number] for number in sorted(records)]
@@ -203,7 +205,14 @@ def main():
                 save_numbers(app, rows)
         except Exception as error:
             errors["integration"] = f"{type(error).__name__}: {error}"
-    report = dict(sale_day=str(args.sale_day), sources=PAGES, apply=args.apply,
+    completed = {"inserted", "already_present", "preserved_existing"} if args.apply else {"matched"}
+    if not errors:
+        result, exit_code = "success", 0
+    elif "integration" not in errors and any(row.get("status") in completed for row in rows):
+        result, exit_code = "partial_success", 2
+    else:
+        result, exit_code = "failed", 1
+    report = dict(result=result, sale_day=str(args.sale_day), sources=PAGES, apply=args.apply,
                   counts=dict(Counter(row["status"] for row in rows if "status" in row)),
                   errors=errors, matches=rows)
     output = json.dumps(report, ensure_ascii=False, indent=2)
@@ -212,7 +221,7 @@ def main():
         args.report_dir.mkdir(parents=True, exist_ok=True)
         filename = args.report_dir / f"{args.sale_day}-{datetime.now(BEIJING):%H%M%S%f}.json"
         filename.write_text(output + "\n", encoding="utf-8")
-    return int(bool(errors))
+    return exit_code
 
 
 if __name__ == "__main__":
