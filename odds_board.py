@@ -1,0 +1,136 @@
+"""Collect CPBao sales-day tables and render the latest available observations."""
+import json
+import re
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from html import escape
+from html.parser import HTMLParser
+from urllib.request import urlopen
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Shanghai")
+MARKETS = {
+    "SPF": ("竞彩足球 · 胜平负", ("主胜", "平", "客胜")),
+    "JQS": ("竞彩足球 · 总进球", tuple("0123456") + ("7+",)),
+    "SF": ("竞彩篮球 · 胜负", ("客胜", "主胜")),
+    "DXF": ("竞彩篮球 · 大小分", ("总分盘口", "大分", "小分")),
+}
+SCHEMA = """CREATE TABLE IF NOT EXISTS cpbao_snapshots (
+    sale_day TEXT NOT NULL, market TEXT NOT NULL, observed TEXT NOT NULL,
+    payload TEXT NOT NULL, error TEXT NOT NULL,
+    PRIMARY KEY (sale_day, market, observed))"""
+
+
+class Table(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.rows = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self.stack.append([])
+        elif tag in ("td", "th") and self.stack:
+            self.stack[-1].append([])
+
+    def handle_data(self, data):
+        if self.stack and self.stack[-1] and data.strip():
+            self.stack[-1][-1].append(data.strip())
+
+    def handle_endtag(self, tag):
+        if tag == "tr" and self.stack:
+            self.rows.append([" ".join(cell) for cell in self.stack.pop()])
+
+
+def price(value):
+    try:
+        number = Decimal(value)
+        return value if number.is_finite() and number > 0 else "—"
+    except InvalidOperation:
+        return "—"
+
+
+def parse(html, market, day):
+    table = Table()
+    table.feed(html)
+    table.close()
+    active = False
+    expected = None
+    games = {}
+    for row in table.rows:
+        header = re.search(r"(20\d\d-\d\d-\d\d)\s*周.*?共\s*(\d+)\s*场", " ".join(row))
+        if header:
+            active = header[1] == day
+            if active:
+                expected = int(header[2])
+            continue
+        if not active or not row:
+            continue
+        number = re.search(r"周[一二三四五六日天]\s*\d{3}(?!\d)", row[0])
+        if not number:
+            continue
+        if len(row) < 5:
+            raise ValueError("比赛行缺少盘口列")
+        count = len(MARKETS[market][1])
+        if market == "SPF":
+            # The first handicap is zero. Stop before the second handicap
+            # and exclude the European odds in the trailing columns.
+            tokens = " ".join(row[4:-2]).split()
+            if not tokens or tokens[0] != "0":
+                raise ValueError("无法定位非让球报价")
+            values = []
+            for token in tokens[1:]:
+                if token.startswith(("+", "-")) and len(token) > 1:
+                    break
+                values.append(token)
+                if len(values) == count:
+                    break
+        else:
+            values = row[4:4 + count]
+        values += [""] * (count - len(values))
+        key = "".join(number[0].split())
+        if key in games:
+            raise ValueError("重复竞彩编号 " + key)
+        games[key] = [key, row[1], row[3], *map(price, values)]
+    if expected != len(games):
+        raise ValueError(f"销售日或场数未确认（页面 {expected}，读取 {len(games)}）")
+    return list(games.values())
+
+
+def collect(market, day):
+    sport = "jclq" if market in ("SF", "DXF") else "jczq"
+    url = (f"https://www.cpbao.com/{sport}/scheme!editNew.action"
+           f"?matchDate={day.replace('-', '')}&passMode=PASS&playType={market}")
+    with urlopen(url, timeout=20) as response:
+        raw = response.read()
+        charset = response.headers.get_content_charset()
+    meta = re.search(rb"""charset\s*=\s*["']?([\w-]+)""", raw[:8192], re.I)
+    return parse(raw.decode(charset or (meta[1].decode() if meta else "utf-8")), market, day)
+
+
+def board(db):
+    day = datetime.now(TZ).date().isoformat()
+    sections = []
+    for market, (name, labels) in MARKETS.items():
+        query = "FROM cpbao_snapshots WHERE market=? AND sale_day=? "
+        latest = db.execute("SELECT error " + query + "ORDER BY observed DESC LIMIT 1", (market, day)).fetchone()
+        row = db.execute("SELECT observed,payload " + query + "AND error='' ORDER BY observed DESC LIMIT 1", (market, day)).fetchone()
+        section = f"<section><h2>{name}</h2>"
+        if latest and latest["error"]:
+            section += "<p>本轮采集失败</p>"
+        if row:
+            games = json.loads(row["payload"])
+            section += f"<p>最近成功采集 {escape(row['observed'][11:19])} · {len(games)} 场</p>"
+            if games:
+                order = "客队 vs 主队" if market in ("SF", "DXF") else "主队 vs 客队"
+                section += "<div><table><thead><tr>" + "".join(f"<th>{x}</th>" for x in ("竞彩编号","赛事",order,*labels)) + "</tr></thead><tbody>"
+                for game in games:
+                    section += "<tr>" + "".join(f"<td>{escape(v)}</td>" for v in game) + "</tr>"
+                section += "</tbody></table></div>"
+        else:
+            section += "<p>本销售日暂无采集记录</p>"
+        sections.append(section + "</section>")
+    return """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="60"><title>最新盘口 · 比赛监测</title>
+<style>*{box-sizing:border-box}body{font:16px/1.5 system-ui,sans-serif;background:#f4f7f5;color:#17352c;max-width:1250px;margin:auto;padding:24px}a{color:#17654e}h1{margin-bottom:0}p{color:#476457}section{background:white;border:1px solid #d8e3db;border-radius:12px;margin:20px 0;padding:16px}h2{font-size:1.15rem;margin:0}section div{overflow:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{padding:8px;text-align:left;white-space:nowrap;border-bottom:1px solid #dee8e0}th{background:#eef4ef}</style>
+<body><main><a href="/">← 比赛监测</a><h1>最新盘口</h1>""" + f"<p>销售日 {day}（北京时间） · 来源 彩票宝 · — 表示暂无报价</p>" + "".join(sections) + "</main></body></html>"
