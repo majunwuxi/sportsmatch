@@ -1952,7 +1952,7 @@ def usage(_:str=Depends(auth)):
     return {"day_utc":today,"used":row["requests"] if row else 0,"budget":int(os.getenv("API_DAILY_LIMIT","90"))}
 
 @app.get("/odds", response_class=HTMLResponse)
-def latest_odds(_:str=Depends(auth)):
+def latest_odds():
     with conn() as db:
         return HTMLResponse(odds_board(db), headers={"Cache-Control":"no-store"})
 
