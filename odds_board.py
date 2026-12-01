@@ -112,15 +112,20 @@ def board(db):
     day = datetime.now(TZ).date().isoformat()
     sections = []
     for market, (name, labels) in MARKETS.items():
-        query = "FROM cpbao_snapshots WHERE market=? AND sale_day=? "
-        latest = db.execute("SELECT error " + query + "ORDER BY observed DESC LIMIT 1", (market, day)).fetchone()
-        row = db.execute("SELECT observed,payload " + query + "AND error='' ORDER BY observed DESC LIMIT 1", (market, day)).fetchone()
+        where = " FROM cpbao_snapshots WHERE market=? AND sale_day<=? "
+        newest = " ORDER BY sale_day DESC, observed DESC LIMIT 1"
+        params = (market, day)
+        latest = db.execute("SELECT error,payload" + where + newest, params).fetchone()
+        row = db.execute("SELECT sale_day,observed,payload" + where +
+                         "AND error='' AND payload<>'[]'" + newest, params).fetchone()
         section = f"<section><h2>{name}</h2>"
         if latest and latest["error"]:
             section += "<p>本轮采集失败</p>"
+        elif latest and latest["payload"] == "[]":
+            section += "<p>最近一次采集为 0 场</p>"
         if row:
             games = json.loads(row["payload"])
-            section += f"<p>最近成功采集 {escape(row['observed'][11:19])} · {len(games)} 场</p>"
+            section += f"<p>销售日 {escape(row['sale_day'])} · 采集于 {escape(row['observed'][:19].replace('T', ' '))} · {len(games)} 场</p>"
             if games:
                 order = "客队 vs 主队" if market in ("SF", "DXF") else "主队 vs 客队"
                 section += "<div><table><thead><tr>" + "".join(f"<th>{x}</th>" for x in ("竞彩编号","赛事",order,*labels)) + "</tr></thead><tbody>"
@@ -128,9 +133,9 @@ def board(db):
                     section += "<tr>" + "".join(f"<td>{escape(v)}</td>" for v in game) + "</tr>"
                 section += "</tbody></table></div>"
         else:
-            section += "<p>本销售日暂无采集记录</p>"
+            section += "<p>暂无历史盘口</p>"
         sections.append(section + "</section>")
     return """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="60"><title>最新盘口 · 比赛监测</title>
 <style>*{box-sizing:border-box}body{font:16px/1.5 system-ui,sans-serif;background:#f4f7f5;color:#17352c;max-width:1250px;margin:auto;padding:24px}a{color:#17654e}h1{margin-bottom:0}p{color:#476457}section{background:white;border:1px solid #d8e3db;border-radius:12px;margin:20px 0;padding:16px}h2{font-size:1.15rem;margin:0}section div{overflow:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{padding:8px;text-align:left;white-space:nowrap;border-bottom:1px solid #dee8e0}th{background:#eef4ef}</style>
-<body><main><a href="/">← 比赛监测</a><h1>最新盘口</h1>""" + f"<p>销售日 {day}（北京时间） · 来源 彩票宝 · — 表示暂无报价</p>" + "".join(sections) + "</main></body></html>"
+<body><main><a href="/">← 比赛监测</a><h1>最新盘口</h1>""" + "<p>北京时间 · 来源 彩票宝 · — 表示暂无报价</p>" + "".join(sections) + "</main></body></html>"
