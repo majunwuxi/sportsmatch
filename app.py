@@ -7,9 +7,10 @@ from functools import lru_cache
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Depends, Query
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.responses import HTMLResponse, FileResponse, Response
+from html import escape
+from fastapi.responses import HTMLResponse, FileResponse, Response, RedirectResponse
 from pydantic import BaseModel, Field
+import hmac
 import secrets
 import base64
 from decimal import Decimal, ROUND_HALF_UP
@@ -50,7 +51,8 @@ if USE_POSTGRES:
         kwargs={"connect_timeout":10,"prepare_threshold":None,"row_factory":dict_row},
         open=True,
     )
-BASIC=HTTPBasic()
+SESSION_COOKIE="__Host-sportsmatch"
+SESSION_SECONDS=12*3600
 STOP=threading.Event()
 LOCK=threading.Lock()
 BALLDONTLIE_LOCK=threading.Lock()
@@ -184,6 +186,7 @@ from odds_board import SCHEMA as CPBAO_SCHEMA, board as odds_board
 def init_db():
     with conn() as db:
         db.execute(CPBAO_SCHEMA)
+        db.execute("CREATE TABLE IF NOT EXISTS admin_sessions (digest TEXT PRIMARY KEY, expires BIGINT NOT NULL)")
     if USE_POSTGRES:
         statements=(
             """CREATE TABLE IF NOT EXISTS tasks (
@@ -363,14 +366,43 @@ def init_db():
         if "line" not in parlay_columns:c.execute("ALTER TABLE parlay_legs ADD COLUMN line REAL")
         if "selections_json" not in parlay_columns:c.execute("ALTER TABLE parlay_legs ADD COLUMN selections_json TEXT NOT NULL DEFAULT '[]'")
 
-def auth(credentials:HTTPBasicCredentials=Depends(BASIC)):
-    username=os.getenv("ADMIN_USER","")
-    password=os.getenv("ADMIN_PASSWORD","")
-    if not username or not password or not (
-       secrets.compare_digest(credentials.username.encode(),username.encode()) and
-       secrets.compare_digest(credentials.password.encode(),password.encode())):
-        raise HTTPException(status_code=401,detail="Unauthorized",headers={"WWW-Authenticate":"Basic"})
-    return credentials.username
+def valid_credentials(user, password):
+    expected_user = os.getenv("ADMIN_USER", "")
+    expected_password = os.getenv("ADMIN_PASSWORD", "")
+    return bool(expected_user and expected_password and
+                secrets.compare_digest(user.encode(), expected_user.encode()) and
+                secrets.compare_digest(password.encode(), expected_password.encode()))
+
+
+def session_digest(token):
+    key = os.getenv("ADMIN_PASSWORD", "").encode()
+    message = os.getenv("ADMIN_USER", "").encode() + b"\0" + token.encode()
+    return hmac.digest(key, message, "sha256").hex()
+
+
+def auth(request:Request):
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if re.fullmatch(r"[A-Za-z0-9_-]{43}", token) and os.getenv("ADMIN_PASSWORD") and os.getenv("ADMIN_USER"):
+        with conn() as db:
+            if db.execute("SELECT 1 FROM admin_sessions WHERE digest=? AND expires>?",
+                          (session_digest(token), int(time.time()))).fetchone():
+                return os.environ["ADMIN_USER"]
+    # Support existing authenticated clients without triggering a browser challenge.
+    scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            user, password = base64.b64decode(encoded, validate=True).decode().split(":", 1)
+        except (ValueError, UnicodeError):
+            pass
+        else:
+            if valid_credentials(user, password):
+                return user
+    if request.method == "GET" and request.url.path == "/":
+        query = request.url.query
+        location = "/login" + ("?" + query if query else "")
+        raise HTTPException(303, headers={"Location":location})
+    raise HTTPException(401, "Unauthorized")
+
 
 def request_json(url,headers=None,post=None):
     data=urllib.parse.urlencode(post).encode() if post else None
@@ -933,7 +965,9 @@ def json_response(payload):
 @app.middleware("http")
 async def guard(request:Request, call_next):
     origin=request.headers.get("origin")
-    expected=os.getenv("PUBLIC_ORIGIN","")
+    expected=os.getenv("PUBLIC_ORIGIN","").rstrip("/")
+    if not expected and request.url.path in {"/login","/logout"}:
+        expected=str(request.base_url).rstrip("/")
     if request.method not in {"GET","HEAD","OPTIONS"} and origin and origin!=expected:
         return JSONResponse({"detail":"Cross-origin write denied"},status_code=403)
     response=await call_next(request)
@@ -1950,6 +1984,67 @@ def usage(_:str=Depends(auth)):
     with conn() as c:
         row=c.execute('SELECT requests FROM "usage" WHERE utc_day=?',(today,)).fetchone()
     return {"day_utc":today,"used":row["requests"] if row else 0,"budget":int(os.getenv("API_DAILY_LIMIT","90"))}
+
+def login_page(request, invalid=False):
+    query = request.url.query
+    action = "/login" + ("?" + escape(query, quote=True) if query else "")
+    error = '<p role="alert">用户名或密码错误，请重新输入。</p>' if invalid else ""
+    return HTMLResponse(f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>登录 · 比赛监测</title>
+<style>*{{box-sizing:border-box}}body{{background:#f4f7f5;color:#17352c;font:16px/1.5 system-ui,sans-serif;margin:0}}
+main{{background:white;border:1px solid #d8e3db;border-radius:14px;padding:28px;max-width:400px;margin:12vh auto}}
+label,input,button{{display:block;width:100%}}label{{margin:16px 0}}input,button{{padding:10px;border:1px solid #98b6a8;border-radius:6px;font:inherit}}
+button{{background:#17654e;color:white;cursor:pointer}}a{{color:#17654e}}[role=alert]{{color:#952e22}}</style>
+<main><h1>登录比赛监测</h1>{error}<form method="post" action="{action}">
+<label>用户名<input name="username" autocomplete="username" required autofocus></label>
+<label>密码<input type="password" name="password" autocomplete="current-password" required></label>
+<button type="submit">登录</button></form><p><a href="/odds">浏览公开盘口</a></p></main></html>""",
+                        status_code=401 if invalid else 200)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_form(request:Request):
+    return login_page(request)
+
+
+@app.post("/login")
+async def login_submit(request:Request):
+    if request.headers.get("content-type", "").split(";")[0] != "application/x-www-form-urlencoded":
+        raise HTTPException(415, "Expected form data")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 16384:
+            raise HTTPException(413, "Form too large")
+        body.extend(chunk)
+    try:
+        fields = urllib.parse.parse_qs(body.decode(), max_num_fields=4)
+    except ValueError:
+        raise HTTPException(400, "Invalid form")
+    if not valid_credentials(fields.get("username", [""])[0], fields.get("password", [""])[0]):
+        return login_page(request, invalid=True)
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    with conn() as db:
+        db.execute("DELETE FROM admin_sessions WHERE expires<=?", (now,))
+        db.execute("INSERT INTO admin_sessions (digest,expires) VALUES (?,?)",
+                   (session_digest(token), now + SESSION_SECONDS))
+    query = request.url.query
+    response = RedirectResponse("/" + ("?" + query if query else ""), status_code=303)
+    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, secure=True,
+                        httponly=True, samesite="lax", path="/")
+    return response
+
+
+@app.post("/logout")
+def logout(request:Request):
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        with conn() as db:
+            db.execute("DELETE FROM admin_sessions WHERE digest=?", (session_digest(token),))
+    response = RedirectResponse("/login", status_code=303)
+    response.delete_cookie(SESSION_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+    return response
+
 
 @app.get("/odds", response_class=HTMLResponse)
 def latest_odds():
