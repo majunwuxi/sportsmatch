@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect latest CPBao match odds
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/sportsmatch
+EnvironmentFile=/opt/sportsmatch/.env
+ExecStart=/opt/sportsmatch/.venv/bin/python -m scripts.collect_cpbao
+TimeoutStartSec=4min

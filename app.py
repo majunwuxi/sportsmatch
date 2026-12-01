@@ -179,7 +179,11 @@ def insert_id(c,sql,parameters):
         return int(row["id"])
     return c.execute(sql,parameters).lastrowid
 
+from odds_board import SCHEMA as CPBAO_SCHEMA, board as odds_board
+
 def init_db():
+    with conn() as db:
+        db.execute(CPBAO_SCHEMA)
     if USE_POSTGRES:
         statements=(
             """CREATE TABLE IF NOT EXISTS tasks (
@@ -1946,6 +1950,11 @@ def usage(_:str=Depends(auth)):
     with conn() as c:
         row=c.execute('SELECT requests FROM "usage" WHERE utc_day=?',(today,)).fetchone()
     return {"day_utc":today,"used":row["requests"] if row else 0,"budget":int(os.getenv("API_DAILY_LIMIT","90"))}
+
+@app.get("/odds", response_class=HTMLResponse)
+def latest_odds(_:str=Depends(auth)):
+    with conn() as db:
+        return HTMLResponse(odds_board(db), headers={"Cache-Control":"no-store"})
 
 @app.get("/",response_class=HTMLResponse)
 def index(_:str=Depends(auth)):
