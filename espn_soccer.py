@@ -4,6 +4,7 @@ import threading
 import time
 import unicodedata
 from datetime import date, datetime, timedelta
+from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -46,12 +47,19 @@ def scoreboard(day, request_json):
         now = time.monotonic()
         if day in _cache and now - _cache[day][0] < 45:
             return _cache[day][1]
-        start = day - timedelta(days=1)
-        url = f"{URL}?dates={start:%Y%m%d}-{day:%Y%m%d}&limit=1000"
-        response = request_json(url)
-        events = response.get("events")
-        if not isinstance(events, list) or len(events) >= 1000:
-            raise RuntimeError("ESPN 赛程响应异常或达到场数上限")
+        events = []
+        for source_day in (day - timedelta(days=1), day):
+            url = f"{URL}?dates={source_day:%Y%m%d}"
+            try:
+                response = request_json(url)
+            except HTTPError as exc:
+                with exc:
+                    detail = exc.read(300).decode("utf-8", "replace").strip()
+                raise RuntimeError(f"ESPN {source_day} HTTP {exc.code}: {detail}") from exc
+            daily = response.get("events") if isinstance(response, dict) else None
+            if not isinstance(daily, list):
+                raise RuntimeError(f"ESPN {source_day} 赛程响应缺少 events")
+            events.extend(daily)
         result = {}
         for event in events:
             competitions = event.get("competitions") or []
