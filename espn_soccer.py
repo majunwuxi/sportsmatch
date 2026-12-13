@@ -49,7 +49,7 @@ def scoreboard(day, request_json):
             return _cache[day][1]
         events = []
         for source_day in (day - timedelta(days=1), day):
-            url = f"{URL}?dates={source_day:%Y%m%d}"
+            url = f"{URL}?dates={source_day:%Y%m%d}&limit=1000"
             try:
                 response = request_json(url)
             except HTTPError as exc:
