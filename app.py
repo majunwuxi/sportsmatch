@@ -10,6 +10,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from html import escape
 from fastapi.responses import HTMLResponse, FileResponse, Response, RedirectResponse
 from pydantic import BaseModel, Field
+import espn_soccer
 import hmac
 import secrets
 import base64
@@ -54,13 +55,11 @@ if USE_POSTGRES:
 SESSION_COOKIE="__Host-sportsmatch"
 SESSION_SECONDS=12*3600
 STOP=threading.Event()
-LOCK=threading.Lock()
 BALLDONTLIE_LOCK=threading.Lock()
 BALLDONTLIE_LAST_REQUEST=0.0
 BALLDONTLIE_FIXTURE_CACHE_TTL_SECONDS=30*60
-# Search results are cached so creating a monitor does not spend another
-# API-Football request per leg; a stale entry only triggers one fresh lookup.
-FOOTBALL_FIXTURE_CACHE_TTL_SECONDS=30*60
+# Keep validated search identities long enough for manual ticket entry.
+FOOTBALL_FIXTURE_CACHE_TTL_SECONDS=7*86400
 # Settlement depends only on a task's bets, scores and status, so the 30 s page
 # refresh and the statistics endpoint can share one computation per snapshot.
 TASK_SNAPSHOT_CACHE={}
@@ -410,23 +409,6 @@ def request_json(url,headers=None,post=None):
     with urllib.request.urlopen(req, timeout=18) as r:
         return json.load(r)
 
-def api(endpoint,params):
-    key=os.getenv("APISPORTS_KEY")
-    if not key: raise RuntimeError("APISPORTS_KEY missing")
-    day=datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    limit=max(1,int(os.getenv("API_DAILY_LIMIT","90")))
-    with LOCK:
-        with conn() as c:
-            if not USE_POSTGRES:c.execute("BEGIN IMMEDIATE")
-            row=c.execute('SELECT requests FROM "usage" WHERE utc_day=?',(day,)).fetchone()
-            used=row["requests"] if row else 0
-            if used>=limit: raise RuntimeError("Daily API budget exhausted")
-            c.execute('INSERT INTO "usage" AS usage_counter (utc_day,requests) VALUES (?,1) ON CONFLICT(utc_day) DO UPDATE SET requests=usage_counter.requests+1',(day,))
-    q=urllib.parse.urlencode(params)
-    result=request_json("https://v3.football.api-sports.io/"+endpoint+"?"+q, {"x-apisports-key":key})
-    if result.get("errors"):raise RuntimeError(str(result["errors"]))
-    return result.get("response",[])
-
 def balldontlie_key():
     key=os.getenv("BALLDONTLIE_API_KEY","").strip()
     return "" if key.casefold() in {"replace_me","your_key","your_api_key"} else key
@@ -526,31 +508,11 @@ def cached_football_fixture(fixture_id):
     return cached_football_fixtures([fixture_id]).get(int(fixture_id))
 
 def football_fixtures_by_id(fixture_ids):
-    """Return provider payloads for the requested fixtures, reusing search results.
-
-    Misses are fetched in one API-Football request (comma-free `id=1-2-3` form) so
-    creating an N-leg ticket costs at most one provider round trip.
-    """
-    ids=[]
-    for value in fixture_ids:
-        try:fixture_id=int(value)
-        except (TypeError,ValueError):continue
-        if fixture_id>0 and fixture_id not in ids:ids.append(fixture_id)
-    found=cached_football_fixtures(ids)
-    missing=[fixture_id for fixture_id in ids if fixture_id not in found]
-    if missing:
-        lookup=missing[0] if len(missing)==1 else "-".join(str(fixture_id) for fixture_id in missing)
-        rows=api("fixtures",{"id":lookup,"timezone":"Asia/Shanghai"})
-        cache_football_fixtures(rows)
-        for row in rows:
-            try:fixture_id=int((row.get("fixture") or {})["id"])
-            except (KeyError,TypeError,ValueError):continue
-            found[fixture_id]=row
-    return found
+    return cached_football_fixtures(fixture_ids)
 
 def football_fixture(fixture_id):
     fixture=football_fixtures_by_id([fixture_id]).get(int(fixture_id))
-    if fixture is None:raise HTTPException(422,"Fixture not accessible")
+    if fixture is None:raise HTTPException(409,"赛程缓存已过期，请重新搜索该比赛")
     return fixture
 
 def _bdl_state(game):
@@ -836,22 +798,11 @@ def _tick_basketball(task):
             (kickoff_value,score,score,provider_status,now.isoformat(),next_at,task_status,task_status,now.isoformat(),task["id"]))
     finish_poll_side_effects(task["id"],int(task["fixture_id"]),message,changed or closed)
 
-def normalize_fixture_team_name(name):
-    value=" ".join(str(name or "").strip().casefold().split())
-    return {"czech republic":"czechia"}.get(value,value)
-
 def _tick(task):
     if task.get("sport","football")=="basketball":return _tick_basketball(task)
     fid=task["fixture_id"]
-    r=api("fixtures",{"id":fid})
-    if len(r)!=1:raise RuntimeError("Fixture unavailable")
-    f=r[0]
-    if int(f["fixture"]["id"])!=fid:raise RuntimeError("Unexpected fixture")
-    home=f["teams"]["home"]["name"]
-    away=f["teams"]["away"]["name"]
-    if (normalize_fixture_team_name(home)!=normalize_fixture_team_name(task["home"]) or
-        normalize_fixture_team_name(away)!=normalize_fixture_team_name(task["away"])):
-        raise RuntimeError(f"Team mismatch: task expects {task['home']} vs {task['away']}; API-Football returned {home} vs {away}")
+    f=espn_soccer.score(task, request_json)
+    home,away=task["home"],task["away"]
     status=f["fixture"]["status"]["short"]
     goals=f.get("goals") or {}
     h=goals.get("home"); a=goals.get("away")
@@ -866,10 +817,17 @@ def _tick(task):
     regulation_score=f"{settle_h}:{settle_a}" if settle_h is not None and settle_a is not None else None
     half=(f.get("score") or {}).get("halftime") or {}
     half_h,half_a=half.get("home"),half.get("away")
+    if not half and task.get("half_score") and status in {"2H","FT","ET","AET","P","PEN"}:
+        half_h,half_a=map(int,task["half_score"].split(":"))
     closed=status in TERMINAL
     now=datetime.now(timezone.utc)
     next_at=(now+timedelta(minutes=task["interval_minutes"])).isoformat()
     ticket=json.loads(task["ticket_json"])
+    if closed and status not in VOID and half_h is None:
+        with conn() as db:
+            needs_half = db.execute("SELECT 1 FROM parlay_legs WHERE fixture_id=? AND market='half_full' LIMIT 1", (fid,)).fetchone()
+        if needs_half or any(t.get("market")=="half_full" for t in ticket):
+            raise RuntimeError("ESPN 半场比分尚未核实，等待下一轮")
     listed_scores=json.loads(task["listed_scores_json"]) if task.get("listed_scores_json") and task.get("listed_scores_verified") else None
     result=outcome(settle_h,settle_a,ticket,half_h,half_a,listed_scores)
     if status in VOID: result={"selection":None,"payout":0,"net":0,"total":result["total"],"review_required":True}
@@ -895,7 +853,7 @@ def _tick(task):
 
 def safe_exception_detail(exc):
     detail=str(exc).strip()
-    for name in ("APISPORTS_KEY","BALLDONTLIE_API_KEY","TELEGRAM_BOT_TOKEN","DATABASE_URL"):
+    for name in ("BALLDONTLIE_API_KEY","TELEGRAM_BOT_TOKEN","DATABASE_URL"):
         secret=os.getenv(name,"")
         if secret:
             detail=detail.replace(secret,"[redacted]")
@@ -1389,7 +1347,30 @@ def put_sporttery_match_number(data:SportteryMatchNoIn,_:str=Depends(auth)):
 def fixtures(date:str=Query(pattern=r"^\d{4}-\d{2}-\d{2}$"),q:str="",sport:Literal["football","basketball"]="football",
              league_code:Literal["nba","wnba"]="nba",_:str=Depends(auth)):
     if sport=="basketball":return basketball_fixtures(date,q,league_code)
-    matches=api("fixtures",{"date":date,"timezone":"Asia/Shanghai"})
+    try:
+        matches=espn_soccer.fixtures(date, request_json, team_directory_by_id())
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise HTTPException(502, f"ESPN 赛程获取失败：{safe_exception_detail(exc)}") from exc
+    # Reuse legacy fixture IDs so a saved game is not monitored twice.
+    with conn() as db:
+        legacy=db.execute("""SELECT fixture_id,home,away,kickoff FROM tasks
+            WHERE sport='football' AND fixture_id<?""", (espn_soccer.BASE,)).fetchall()
+    previous={}
+    for task in legacy:
+        try:
+            when=espn_soccer.kickoff(task["kickoff"])
+        except (ValueError,AttributeError):
+            continue
+        if when.date().isoformat()==date:
+            identity=(when,espn_soccer.key(task["home"]),espn_soccer.key(task["away"]))
+            previous.setdefault(identity,[]).append(task["fixture_id"])
+    for match in matches:
+        identity=(espn_soccer.kickoff(match["fixture"]["date"]),
+                  espn_soccer.key(match["teams"]["home"]["name"]),
+                  espn_soccer.key(match["teams"]["away"]["name"]))
+        ids=previous.get(identity,[])
+        if len(ids)==1:
+            match["fixture"]["id"]=ids[0]
     cache_football_fixtures(matches)
     term=q.strip().casefold()
     search_terms=[term] if term else []
@@ -1641,15 +1622,13 @@ def create_parlay(data:ParlayIn,_:str=Depends(auth)):
         if internal_id in internal_ids.values():raise HTTPException(422,"同一场比赛不能重复作为多条比赛腿")
         internal_ids[id(leg)]=internal_id
     # Reuse existing task rows by provider-specific ID. Basketball IDs are
-    # namespaced so NBA, WNBA, and API-Football fixtures cannot collide.
+    # namespaced so NBA, WNBA, and ESPN fixtures cannot collide.
     fixture_ids=list(internal_ids.values())
     fixtures={}
     with conn() as c:
         existing={int(row["fixture_id"]):dict(row) for row in c.execute(
             "SELECT * FROM tasks WHERE fixture_id IN ("+",".join("?" for _ in fixture_ids)+")",fixture_ids)}
-    # Validate every missing football leg with at most one provider request; the
-    # search that produced these fixtures already cached them, so this is usually
-    # a pure database read.
+    # Validate all football legs against the saved search results.
     missing_football=[int(leg.fixture_id) for leg in data.legs
         if leg.sport!="basketball" and internal_ids[id(leg)] not in existing]
     football_data=football_fixtures_by_id(missing_football) if missing_football else {}
@@ -1673,7 +1652,7 @@ def create_parlay(data:ParlayIn,_:str=Depends(auth)):
         else:
             fixture=football_data.get(int(leg.fixture_id))
             if fixture is None or int((fixture.get("fixture") or {}).get("id",0))!=leg.fixture_id:
-                raise HTTPException(422,f"第{data.legs.index(leg)+1}场比赛无法在 API-Football 中核实")
+                raise HTTPException(422,f"第{data.legs.index(leg)+1}场比赛缺少 ESPN 赛程缓存，请重新搜索")
             fixtures[internal_id]={"sport":"football","provider_game_id":str(leg.fixture_id),"league_code":None,
                 "home":fixture["teams"]["home"]["name"],"away":fixture["teams"]["away"]["name"],
                 "league_name":(fixture.get("league") or {}).get("name"),"kickoff":fixture["fixture"]["date"]}
