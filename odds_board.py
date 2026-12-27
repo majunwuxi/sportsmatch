@@ -11,10 +11,13 @@ from zoneinfo import ZoneInfo
 TZ = ZoneInfo("Asia/Shanghai")
 MARKETS = {
     "SPF": ("竞彩足球 · 胜平负", ("主胜", "平", "客胜")),
+    "RQSPF": ("竞彩足球 · 让球胜平负", ("主队让球数", "让胜", "让平", "让负")),
     "JQS": ("竞彩足球 · 总进球", tuple("0123456") + ("7+",)),
     "SF": ("竞彩篮球 · 胜负", ("客胜", "主胜")),
+    "RFSF": ("竞彩篮球 · 让分胜负", ("主队让分值", "让分客胜", "让分主胜")),
     "DXF": ("竞彩篮球 · 大小分", ("总分盘口", "大分", "小分")),
 }
+BASKETBALL = {"SF", "RFSF", "DXF"}
 SCHEMA = """CREATE TABLE IF NOT EXISTS cpbao_snapshots (
     sale_day TEXT NOT NULL, market TEXT NOT NULL, observed TEXT NOT NULL,
     payload TEXT NOT NULL, error TEXT NOT NULL,
@@ -50,6 +53,33 @@ def price(value):
         return "—"
 
 
+def quotes(row, market):
+    count = len(MARKETS[market][1])
+    if market in ("SPF", "RQSPF"):
+        # Both sets of prices share the SPF page. Exclude European odds and analysis.
+        tokens = " ".join(row[4:-2]).split()
+        split = next((i for i, token in enumerate(tokens)
+                      if re.fullmatch(r"[+-][1-9]\d*", token)), len(tokens))
+        if market == "RQSPF":
+            if split == len(tokens):
+                return ["—"] * count
+            odds = tokens[split + 1:split + 4]
+            # In a flattened cell a missing token leaves the outcome ambiguous.
+            prices = list(map(price, odds)) if len(odds) == 3 else ["—"] * 3
+            return [tokens[split], *prices]
+        if not tokens or tokens[0] != "0":
+            raise ValueError("无法定位非让球报价")
+        values = tokens[1:split][:count]
+    elif market == "RFSF":
+        # CPBao lists the away price first, then the signed home line and home price.
+        if len(row) < 7 or not re.fullmatch(r"[+-]\d+(?:\.\d+)?", row[5]):
+            return ["—"] * count
+        return [row[5], price(row[4]), price(row[6])]
+    else:
+        values = row[4:4 + count]
+    return list(map(price, values)) + ["—"] * (count - len(values))
+
+
 def parse(html, market, day):
     table = Table()
     table.feed(html)
@@ -71,41 +101,34 @@ def parse(html, market, day):
             continue
         if len(row) < 5:
             raise ValueError("比赛行缺少盘口列")
-        count = len(MARKETS[market][1])
-        if market == "SPF":
-            # The first handicap is zero. Stop before the second handicap
-            # and exclude the European odds in the trailing columns.
-            tokens = " ".join(row[4:-2]).split()
-            if not tokens or tokens[0] != "0":
-                raise ValueError("无法定位非让球报价")
-            values = []
-            for token in tokens[1:]:
-                if token.startswith(("+", "-")) and len(token) > 1:
-                    break
-                values.append(token)
-                if len(values) == count:
-                    break
-        else:
-            values = row[4:4 + count]
-        values += [""] * (count - len(values))
         key = "".join(number[0].split())
         if key in games:
             raise ValueError("重复竞彩编号 " + key)
-        games[key] = [key, row[1], row[3], *map(price, values)]
+        games[key] = [key, row[1], row[3], *quotes(row, market)]
     if expected != len(games):
         raise ValueError(f"销售日或场数未确认（页面 {expected}，读取 {len(games)}）")
     return list(games.values())
 
 
-def collect(market, day):
-    sport = "jclq" if market in ("SF", "DXF") else "jczq"
+def fetch_page(market, day):
+    sport = "jclq" if market in BASKETBALL else "jczq"
     url = (f"https://www.cpbao.com/{sport}/scheme!editNew.action"
            f"?matchDate={day.replace('-', '')}&passMode=PASS&playType={market}")
     with urlopen(url, timeout=20) as response:
         raw = response.read()
         charset = response.headers.get_content_charset()
     meta = re.search(rb"""charset\s*=\s*["']?([\w-]+)""", raw[:8192], re.I)
-    return parse(raw.decode(charset or (meta[1].decode() if meta else "utf-8")), market, day)
+    return raw.decode(charset or (meta[1].decode() if meta else "utf-8"))
+
+
+def collect(market, day, *, pages=None):
+    source = "SPF" if market == "RQSPF" else market
+    if pages is None:
+        pages = {}
+    key = (source, day)
+    if key not in pages:
+        pages[key] = fetch_page(source, day)
+    return parse(pages[key], market, day)
 
 
 def board(db):
@@ -127,7 +150,7 @@ def board(db):
             games = json.loads(row["payload"])
             section += f"<p>销售日 {escape(row['sale_day'])} · 采集于 {escape(row['observed'][:19].replace('T', ' '))} · {len(games)} 场</p>"
             if games:
-                order = "客队 vs 主队" if market in ("SF", "DXF") else "主队 vs 客队"
+                order = "客队 vs 主队" if market in BASKETBALL else "主队 vs 客队"
                 section += "<div><table><thead><tr>" + "".join(f"<th>{x}</th>" for x in ("竞彩编号","赛事",order,*labels)) + "</tr></thead><tbody>"
                 for game in games:
                     section += "<tr>" + "".join(f"<td>{escape(v)}</td>" for v in game) + "</tr>"
@@ -138,4 +161,4 @@ def board(db):
     return """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="60"><title>最新盘口 · 比赛监测</title>
 <style>*{box-sizing:border-box}body{font:16px/1.5 system-ui,sans-serif;background:#f4f7f5;color:#17352c;max-width:1250px;margin:auto;padding:24px}a{color:#17654e}h1{margin-bottom:0}p{color:#476457}section{background:white;border:1px solid #d8e3db;border-radius:12px;margin:20px 0;padding:16px}h2{font-size:1.15rem;margin:0}section div{overflow:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{padding:8px;text-align:left;white-space:nowrap;border-bottom:1px solid #dee8e0}th{background:#eef4ef}</style>
-<body><main><a href="/">← 比赛监测</a><h1>最新盘口</h1>""" + "<p>北京时间 · 来源 彩票宝 · — 表示暂无报价</p>" + "".join(sections) + "</main></body></html>"
+<body><main><a href="/">← 比赛监测</a><h1>最新盘口</h1>""" + "<p>北京时间 · 来源 彩票宝 · — 表示暂无报价</p><p>盘口以主队为准，负号表示主队让球或让分，正号表示主队受让。</p>" + "".join(sections) + "</main></body></html>"

@@ -10,9 +10,10 @@ def main():
     failed = False
     with conn() as db:
         db.execute(SCHEMA)
+    pages = {}  # Share the SPF response within this run only.
     for market in MARKETS:
         try:
-            games = collect(market, day)
+            games = collect(market, day, pages=pages)
             error = ""
         except (OSError, ValueError, LookupError) as exc:
             error = str(exc)

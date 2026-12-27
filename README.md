@@ -34,6 +34,17 @@ Basketball ticket JSON records the ticket's actual SP and, for handicap/total ma
 
 ChatGPT Sites can be evaluated for the frontend, but this Python background scheduler requires an always-on runtime. See `SITES.md`.
 
+## 竞彩盘口
+
+`python -m scripts.collect_cpbao` 从彩票宝采集竞彩足球胜平负、让球胜平负、总进球和竞彩篮球胜负、让分胜负、大小分。每轮按销售日、玩法和时间追加到 `cpbao_snapshots`。公开页面 `/odds` 显示各玩法最近一次有比赛的成功快照。
+
+盘口以主队为准，负号代表主队让球或让分，正号代表主队受让。快照中，竞彩编号、赛事、对阵之后的列依次为
+
+| 玩法 | 对阵顺序 | 盘口及赔率 |
+| --- | --- | --- |
+| RQSPF 让球胜平负 | 主队 vs 客队 | 主队让球数、让胜、让平、让负 |
+| RFSF 让分胜负 | 客队 vs 主队 | 主队让分值、让分客胜、让分主胜 |
+
 ## ChatGPT Site
 
 The owner-private Sites dashboard lives under `site/`; see SITES.md and TEST_REPORT.md. Screenshot and basketball receipt OCR run in the user's browser and only send reviewed bet data to the backend; the image itself is not uploaded. Basketball receipt parsing extracts its market, teams, selection, SP, issue and total stake; the sample currently verified is a winning-margin receipt. The parlay text parser also runs locally and requires each team to be bound to a real fixture. The editable exact-score list is built from all recognized exact-score/SP candidates, not only selected bets. PaddleOCR.js 0.4.2 with PP-OCRv5 runs as the primary browser OCR engine; its package, model files, and WASM runtime are fetched from pinned public CDNs on first use. Tesseract.js remains a fallback. Confirm every parsed market, selection, SP and (when using an “other” score bet) the complete exact-score list before creating a monitor. The backend does not scrape NetEase or fetch official odds. After backend changes, follow DEPLOY.md to restart only `sportsmatch-web.service`.
