@@ -45,6 +45,29 @@ ChatGPT Sites can be evaluated for the frontend, but this Python background sche
 | RQSPF 让球胜平负 | 主队 vs 客队 | 主队让球数、让胜、让平、让负 |
 | RFSF 让分胜负 | 客队 vs 主队 | 主队让分值、让分客胜、让分主胜 |
 
+### 采集质量与告警
+
+采集器在同一事务内追加六个市场快照和一条 `cpbao_runs` 记录。查询最近一轮可使用
+
+```sql
+SELECT finished, sale_day, status, partial_streak, alerted, details
+FROM cpbao_runs ORDER BY finished DESC LIMIT 1;
+```
+
+| 整轮状态 | 判断条件 | 退出码 |
+| --- | --- | --- |
+| SUCCESS | 全部市场正常，包含明确标注当天 0 场的 NO_GAMES | 0 |
+| PARTIAL_SUCCESS | 部分场次或市场异常，至少一项未失败 | 0 |
+| FAILED | 六项全部失败、数据库写入失败或关键异常 | 1 |
+
+只有目标销售日明确标记零场且无赛事行才视为正常空场。页面为空、日期无法确认或有比赛却没有有效赔率都属于市场失败。部分市场正常零场而其他市场失败时，整轮为 PARTIAL_SUCCESS，可能没有可用于预测的比赛。
+
+`details` 是以市场代码为键的 JSON，包含市场状态、观测时间 observed、识别场数 rows、有可用赔率场数 usable、完整场数 complete、警告列表 warnings 和错误 error。预测端应按 sale_day、市场代码、observed 精确匹配本轮快照，过滤失败市场、缺失字段和过期数据。新快照缺失字段为 JSON null，旧记录可能使用破折号。页面回退、跨日或超过 20 分钟时显示历史标识并保留原时间，不能用旧价补齐本轮。
+
+用 `journalctl -u sportsmatch-odds.service -n 100 --no-pager` 查看警告与整轮摘要，括号为完整场数与识别场数。连续 3 轮部分成功触发 ODDS_ALERT，复用现有 Telegram 配置。送达后本段连续异常不再重复发送，未送达则在下一次部分成功时重试。非部分成功轮次会重置计数。整轮失败立即告警。数据库故障可能无法留下本轮记录，需同时监控退出码和日志。未配置 Telegram 时只有日志告警。
+
+首次发布先重启新版网页服务，再运行新版采集器。若回滚采集器，保留兼容 null 的页面渲染代码。无需改动定时器。
+
 ## ChatGPT Site
 
 The owner-private Sites dashboard lives under `site/`; see SITES.md and TEST_REPORT.md. Screenshot and basketball receipt OCR run in the user's browser and only send reviewed bet data to the backend; the image itself is not uploaded. Basketball receipt parsing extracts its market, teams, selection, SP, issue and total stake; the sample currently verified is a winning-margin receipt. The parlay text parser also runs locally and requires each team to be bound to a real fixture. The editable exact-score list is built from all recognized exact-score/SP candidates, not only selected bets. PaddleOCR.js 0.4.2 with PP-OCRv5 runs as the primary browser OCR engine; its package, model files, and WASM runtime are fetched from pinned public CDNs on first use. Tesseract.js remains a fallback. Confirm every parsed market, selection, SP and (when using an “other” score bet) the complete exact-score list before creating a monitor. The backend does not scrape NetEase or fetch official odds. After backend changes, follow DEPLOY.md to restart only `sportsmatch-web.service`.

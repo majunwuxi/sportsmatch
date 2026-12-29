@@ -1,7 +1,8 @@
 """Collect CPBao sales-day tables and render the latest available observations."""
 import json
+import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
 from html.parser import HTMLParser
@@ -48,9 +49,9 @@ class Table(HTMLParser):
 def price(value):
     try:
         number = Decimal(value)
-        return value if number.is_finite() and number > 0 else "—"
+        return value if number.is_finite() and number > 0 else None
     except InvalidOperation:
-        return "—"
+        return None
 
 
 def quotes(row, market):
@@ -62,25 +63,32 @@ def quotes(row, market):
                       if re.fullmatch(r"[+-][1-9]\d*", token)), len(tokens))
         if market == "RQSPF":
             if split == len(tokens):
-                return ["—"] * count
-            odds = tokens[split + 1:split + 4]
+                return [None] * count
+            odds = tokens[split + 1:]
             # In a flattened cell a missing token leaves the outcome ambiguous.
-            prices = list(map(price, odds)) if len(odds) == 3 else ["—"] * 3
+            prices = list(map(price, odds)) if len(odds) == 3 else [None] * 3
             return [tokens[split], *prices]
         if not tokens or tokens[0] != "0":
-            raise ValueError("无法定位非让球报价")
-        values = tokens[1:split][:count]
+            return [None] * count
+        values = tokens[1:split]
+        if len(values) != count:
+            return [None] * count
     elif market == "RFSF":
         # CPBao lists the away price first, then the signed home line and home price.
         if len(row) < 7 or not re.fullmatch(r"[+-]\d+(?:\.\d+)?", row[5]):
-            return ["—"] * count
+            return [None] * count
         return [row[5], price(row[4]), price(row[6])]
     else:
         values = row[4:4 + count]
-    return list(map(price, values)) + ["—"] * (count - len(values))
+    return list(map(price, values)) + [None] * (count - len(values))
 
 
-def parse(html, market, day):
+def parse(html, market, day, *, warnings=None):
+    def warn(reason):
+        logging.warning("%s %s %s", day, market, reason)
+        if warnings is not None:
+            warnings.append(reason)
+
     table = Table()
     table.feed(html)
     table.close()
@@ -99,14 +107,27 @@ def parse(html, market, day):
         number = re.search(r"周[一二三四五六日天]\s*\d{3}(?!\d)", row[0])
         if not number:
             continue
-        if len(row) < 5:
-            raise ValueError("比赛行缺少盘口列")
         key = "".join(number[0].split())
         if key in games:
-            raise ValueError("重复竞彩编号 " + key)
-        games[key] = [key, row[1], row[3], *quotes(row, market)]
-    if expected != len(games):
+            warn(f"{key} 重复竞彩编号，忽略重复行")
+            continue
+        if len(row) < 4 or not row[3]:
+            warn(f"{key} 缺少对阵信息")
+            continue
+        labels = MARKETS[market][1]
+        try:
+            values = quotes(row, market)
+        except (ValueError, LookupError, TypeError, ArithmeticError, RuntimeError) as exc:
+            warn(f"{key} 解析异常 {type(exc).__name__}")
+            values = [None] * len(labels)
+        missing = [label for label, value in zip(labels, values) if value is None]
+        if missing:
+            warn(f"{key} 缺少报价 " + "、".join(missing))
+        games[key] = [key, row[1], row[3], *values]
+    if expected is None or (expected and not games) or (expected == 0 and games):
         raise ValueError(f"销售日或场数未确认（页面 {expected}，读取 {len(games)}）")
+    if expected != len(games):
+        warn(f"场数不符，页面 {expected}，读取 {len(games)}")
     return list(games.values())
 
 
@@ -121,24 +142,35 @@ def fetch_page(market, day):
     return raw.decode(charset or (meta[1].decode() if meta else "utf-8"))
 
 
-def collect(market, day, *, pages=None):
+def collect(market, day, *, pages=None, warnings=None):
     source = "SPF" if market == "RQSPF" else market
     if pages is None:
         pages = {}
     key = (source, day)
     if key not in pages:
         pages[key] = fetch_page(source, day)
-    return parse(pages[key], market, day)
+    return parse(pages[key], market, day, warnings=warnings)
+
+
+def is_historical(row, latest, now):
+    if row["observed"] != latest["observed"] or row["sale_day"] != now.date().isoformat():
+        return True
+    try:
+        observed = datetime.fromisoformat(row["observed"])
+    except ValueError:
+        return True
+    return observed.tzinfo is None or not timedelta(0) <= now - observed <= timedelta(minutes=20)
 
 
 def board(db):
-    day = datetime.now(TZ).date().isoformat()
+    now = datetime.now(TZ)
+    day = now.date().isoformat()
     sections = []
     for market, (name, labels) in MARKETS.items():
         where = " FROM cpbao_snapshots WHERE market=? AND sale_day<=? "
         newest = " ORDER BY sale_day DESC, observed DESC LIMIT 1"
         params = (market, day)
-        latest = db.execute("SELECT error,payload" + where + newest, params).fetchone()
+        latest = db.execute("SELECT observed,error,payload" + where + newest, params).fetchone()
         row = db.execute("SELECT sale_day,observed,payload" + where +
                          "AND error='' AND payload<>'[]'" + newest, params).fetchone()
         section = f"<section><h2>{name}</h2>"
@@ -148,12 +180,16 @@ def board(db):
             section += "<p>最近一次采集为 0 场</p>"
         if row:
             games = json.loads(row["payload"])
+            if is_historical(row, latest, now):
+                section += "<p><strong>历史盘口，非实时数据</strong></p>"
+            if any(None in game or "—" in game for game in games):
+                section += "<p>部分报价缺失</p>"
             section += f"<p>销售日 {escape(row['sale_day'])} · 采集于 {escape(row['observed'][:19].replace('T', ' '))} · {len(games)} 场</p>"
             if games:
                 order = "客队 vs 主队" if market in BASKETBALL else "主队 vs 客队"
                 section += "<div><table><thead><tr>" + "".join(f"<th>{x}</th>" for x in ("竞彩编号","赛事",order,*labels)) + "</tr></thead><tbody>"
                 for game in games:
-                    section += "<tr>" + "".join(f"<td>{escape(v)}</td>" for v in game) + "</tr>"
+                    section += "<tr>" + "".join(f"<td>{escape(v) if v is not None else '—'}</td>" for v in game) + "</tr>"
                 section += "</tbody></table></div>"
         else:
             section += "<p>暂无历史盘口</p>"
